@@ -9,7 +9,7 @@ class Settings(BaseSettings):
     DEBUG: bool = True
     
     # Google AI settings
-    GOOGLE_AI_API_KEY: str = "AIzaSyAoej86_8DK0Knp6kR1LBIxClhHdJixD6o"
+    GOOGLE_AI_API_KEY: str = "AIzaSyBQF-5qrCa2unOBX-4DexsaVbLq2KnsoKA"
     # Firebase settings
     FIREBASE_PROJECT_ID: Optional[str] = None
     FIREBASE_SERVICE_ACCOUNT_PATH: str = "app/secrets/conci-c386a-firebase-adminsdk-fbsvc-5c411214c5.json"

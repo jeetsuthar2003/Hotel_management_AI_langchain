@@ -16,7 +16,7 @@ def request_department(
     Request assistance from any hotel department.
     
     Args:
-        content: Description of the request (e.g., "Please bring 2 water bottles", "Clean room at 3 PM", "Fix broken AC")
+        content: ALWAYS ENGLISH LANGUAGE. Description of the request (e.g., "Please bring 2 water bottles", "Clean room at 3 PM", "Fix broken AC")
         department: The department to handle the request - one of: room_service, housekeeping, maintenance, security, medical, luggage, front_desk
     
     Returns:

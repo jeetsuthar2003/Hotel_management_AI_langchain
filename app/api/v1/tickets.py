@@ -39,6 +39,8 @@ class UpdateTicketRequest(BaseModel):
     action: str  # "claim" or "resolve"
     staff_id: str
     ticket_id: str
+    is_chargable: Optional[bool] = False
+    charge: Optional[float] = 0
 
 class UpdateTicketResponse(BaseModel):
     status: str = "success"
@@ -480,7 +482,9 @@ async def update_ticket(request: UpdateTicketRequest):
             
         elif request.action.lower() == "resolve":
             update_data = {
-                "status": "resolved"
+                "status": "resolved",
+                "is_chargable": request.is_chargable,
+                "charge": request.charge
             }
             
             message = f"Ticket resolved by staff {request.staff_id}"
