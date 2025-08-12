@@ -182,20 +182,19 @@ class PineconeRawUpsertService:
             Dict containing search results
         """
         try:
-            # Prepare search parameters
+            # Prepare search parameters without filter (will filter client-side)
             search_params = {
                 "namespace": "__default__",  # Use explicit default namespace
                 "query": {
                     "inputs": {"text": query},
-                    "top_k": top_k
+                    "top_k": top_k * 3 if hotel_id else top_k  # Get more results if filtering needed
                 },
                 "fields": ["text", "hotel_id", "word_count"]
             }
             
-            # Add filter for hotel_id if provided
+            # Log search information
             if hotel_id:
-                search_params["filter"] = {"hotel_id": {"$eq": hotel_id}}
-                logger.info(f"Searching with hotel_id filter: {hotel_id}")
+                logger.info(f"Searching with hotel_id filter (client-side): {hotel_id}")
             else:
                 logger.info("Searching across all hotels")
             
@@ -229,6 +228,25 @@ class PineconeRawUpsertService:
                     })()
                     result_item.metadata['id'] = hit.get('_id', '')
                     results.append(result_item)
+            
+            # Filter by hotel_id on client side if specified
+            if hotel_id and results:
+                filtered_results = []
+                for result in results:
+                    # Extract hotel_id from metadata
+                    result_hotel_id = None
+                    if hasattr(result, 'metadata'):
+                        result_hotel_id = result.metadata.get('hotel_id')
+                    elif hasattr(result, '__dict__'):
+                        result_hotel_id = result.__dict__.get('hotel_id')
+                    
+                    # Include if hotel_id matches
+                    if result_hotel_id == hotel_id:
+                        filtered_results.append(result)
+                
+                # Limit to requested top_k after filtering
+                results = filtered_results[:top_k]
+                logger.info(f"Filtered results to {len(results)} items matching hotel_id '{hotel_id}'")
             
             logger.info(f"Search completed. Found {len(results)} results for query: '{query}'")
             

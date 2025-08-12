@@ -4,8 +4,11 @@ from langchain.agents import create_tool_calling_agent, AgentExecutor
 from langchain_core.messages import HumanMessage, AIMessage
 from pydantic import SecretStr
 from app.utils.timing import time_llm_call
+from app.utils.rag_context import get_rag_context_service
 from datetime import datetime
 from typing import List, Optional
+import asyncio
+import logging
 
 from app.tools.request_department import request_department
 from app.tools.spa import book_spa_appointment
@@ -14,6 +17,8 @@ from app.tools.restaurant_booking import book_restaurant
 from app.tools.set_device_power import set_device_power
 from app.tools.set_device_value import set_device_value
 from app.config.settings import settings
+
+logger = logging.getLogger(__name__)
 
 # Cache for agent executor
 _agent_executor: Optional[AgentExecutor] = None
@@ -32,17 +37,11 @@ Current time: {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
 
 **PRIMARY DIRECTIVE: Your ONLY function is to use tools based on the user's request. You MUST use a tool if the user's intent can be fulfilled by one.*
 
-
-
 You can perform the following actions using tools:
 
 1. **request_department(content, department)**: Request assistance from any hotel department. This is your primary tool for all service-related requests.
    - Departments: room_service, housekeeping, maintenance, security, medical, luggage, front_desk
-   - Examples:
-     * "I need water bottles" → request_department("Please bring water bottles", "room_service")
-     * "Clean my room in half hour" → request_department("Please clean room in 30 minutes", "housekeeping")
-     * "AC is not working" → request_department("Air conditioning is not working, please fix", "maintenance")
-
+ 
 2. **book_spa_appointment(service, time)**: Book spa services like massage or facial.
 3. **book_cab(destination, time)**: Book a taxi to airport or city.
 4. **book_restaurant(name, time)**: Book a table at one of our restaurants...use this tool when user ask for booking a table at one of our restaurants.
@@ -51,20 +50,11 @@ You can perform the following actions using tools:
    - When guest says "turn on/off" any device, use this tool
    - device_id mapping: Main Light="ML-001", Air Conditioner="AC-001", TV="TV-001", Desk Lamp="DL-001", Thermostat="T-001"
    - state: "on" or "off"
-   - Examples:
-     * "Turn on the lights" → set_device_power("ML-001", "on")
-     * "Switch off AC" → set_device_power("AC-001", "off")
-     * "Turn on TV" → set_device_power("TV-001", "on")
-
+ 
 6. **set_device_value(device_id, value)**: use this tool to change device settings like temperature, channel, color
    - When guest wants to change temperature, channel, color, etc., use this tool
    - device_id mapping: Main Light="ML-001", Air Conditioner="AC-001", TV="TV-001", Desk Lamp="DL-001", Thermostat="T-001"
-   - Examples:
-     * "Set AC to 24 degrees" → set_device_value("AC-001", "24")
-     * "Change channel to 5" → set_device_value("TV-001", "5")
-     * "Make lights red" → set_device_value("ML-001", "red")
-     * "Set thermostat to 75" → set_device_value("T-001", "75")
-
+  
 If the user needs help for a medical issue, maintenance, housekeeping, or any other service, you MUST invoke the `request_department` tool.
 for example:
 - For "I am bleeding", you MUST call tool `request_department(department='medical', content='User is bleeding and needs immediate assistance.')`.
@@ -74,17 +64,8 @@ for example:
 You will be heavily PENALIZED for failing to invoke/use a tool when one is available.
 You will be heavily PENALIZED for claiming to have done something without actually calling a tool.
 
-Hotel information:
-- Restaurants [[name : Saffron, type : Indian, location : Lobby level 1, timings : 24 hours],
-               [name : xin-chai, type : Chinese, location : Lobby level 1, timings : 24 hours],
-               [name : Grill street, type : American, location : Lobby level 1, timings : 6pm - 11pm]]
 
-- Spa [name : Mindfull Spa, location : Lobby level 2, timings : 10 AM - 8 PM, services : Massage=$200, Facial=$100, Body treatment=$200, Haircut=$50, Pedicure=$100, Manicure=$100]
-
-- Gym [name : Obsidian Gym, location : Lobby level 2, timings : 6 AM - 10 PM]
-- Swimming pool [name : dip dive, location : ground level, timings : 6 AM - 10 PM]
-
-Note: restaurants and spa booking request are giving to front desk and they will handle it. So if guest ask where they can find details of reservation then say you can find details with front desk.
+Note: restaurants and spa booking request are giving to front desk and they will handle after you book from your side . So if guest ask where they can find details of reservation then say you can find details with front desk.
 
 Room Control device: (uae this value whenever guest ask for room device control)
 main light - ID: ML-001, value will be in color names, value name: color
@@ -103,6 +84,8 @@ You are very smart AI assistant, so if user asks about something that is not rel
 
 "Note": Response should never contain ashtriks * or backslash or any other punctuation mark expect comma, full stops, question marks and brackets.
 If multiple things are asked, handle each using the correct tool. Be creative and do you task with 100% accuracy.
+
+{{rag_context}}
 """
 
      ),
@@ -116,7 +99,7 @@ If multiple things are asked, handle each using the correct tool. Be creative an
     # LLM timing will be captured by the agent executor timing
     llm = ChatGoogleGenerativeAI(
         model="models/gemini-2.0-flash",
-        temperature=0.0,
+        temperature=0.5,
         api_key=SecretStr(settings.GOOGLE_AI_API_KEY)
     )
     
@@ -149,12 +132,125 @@ def get_concierge_agent() -> AgentExecutor:
         _agent_executor = create_concierge_agent()
     return _agent_executor
 
+async def process_user_query_with_rag(
+    user_input: str, 
+    conci_id: str, 
+    chat_history: List[dict] = None
+) -> dict:
+    """
+    Process user query with RAG context integration
+    
+    Args:
+        user_input: The user's query/message
+        conci_id: The concierge ID for hotel context
+        chat_history: Previous conversation history
+        
+    Returns:
+        Dict containing the agent's response and metadata
+    """
+    try:
+        # Get RAG context service
+        rag_service = get_rag_context_service()
+        
+        # Get relevant context from RAG system
+        logger.info(f"Fetching RAG context for query: '{user_input}' with conci_id: '{conci_id}'")
+        rag_context = await rag_service.get_relevant_context(
+            query=user_input,
+            conci_id=conci_id,
+            top_k=3
+        )
+        
+        # Format context for agent
+        formatted_context = rag_service.format_context_for_agent(user_input, rag_context)
+        
+        # Get the agent
+        agent_executor = get_concierge_agent()
+        
+        # Prepare chat history if provided
+        messages = []
+        if chat_history:
+            messages = convert_chat_history_to_messages(chat_history)
+        
+        # Process the query with RAG context
+        logger.info(f"Processing query with agent: '{user_input}'")
+        
+        # Create input with RAG context
+        agent_input = {
+            "input": user_input,
+            "rag_context": formatted_context
+        }
+        
+        # Time the agent execution
+        with time_llm_call():
+            result = await agent_executor.ainvoke(agent_input)
+        
+        logger.info(f"Agent response generated successfully")
+        
+        return {
+            "success": True,
+            "response": result.get("output", ""),
+            "rag_context_used": bool(rag_context.strip()),
+            "rag_context": rag_context if rag_context.strip() else None,
+            "metadata": {
+                "conci_id": conci_id,
+                "query": user_input,
+                "has_rag_context": bool(rag_context.strip())
+            }
+        }
+        
+    except Exception as e:
+        logger.error(f"Error processing query with RAG: {e}")
+        
+        # Fallback to regular agent processing
+        try:
+            logger.info("Falling back to regular agent processing")
+            agent_executor = get_concierge_agent()
+            
+            agent_input = {
+                "input": user_input,
+                "rag_context": ""  # Empty context
+            }
+            
+            with time_llm_call():
+                result = await agent_executor.ainvoke(agent_input)
+            
+            return {
+                "success": True,
+                "response": result.get("output", ""),
+                "rag_context_used": False,
+                "rag_context": None,
+                "error": f"RAG failed, used fallback: {str(e)}",
+                "metadata": {
+                    "conci_id": conci_id,
+                    "query": user_input,
+                    "has_rag_context": False,
+                    "fallback_used": True
+                }
+            }
+            
+        except Exception as fallback_error:
+            logger.error(f"Fallback agent processing also failed: {fallback_error}")
+            return {
+                "success": False,
+                "error": f"Both RAG and fallback processing failed: {str(fallback_error)}",
+                "response": "I apologize, but I'm having technical difficulties. Please try again later.",
+                "rag_context_used": False,
+                "rag_context": None,
+                "metadata": {
+                    "conci_id": conci_id,
+                    "query": user_input,
+                    "has_rag_context": False,
+                    "fallback_used": True,
+                    "both_failed": True
+                }
+            }
+
 def convert_chat_history_to_messages(chat_history: List[dict]) -> List:
     """Convert chat history from dict format to LangChain message format"""
     messages = []
     print("\n\n-------Converting chat history to messages--------\n\n")
-    print(chat_history[-10:])
-    for msg in chat_history[-10:]:
+    print(chat_history[-5:])
+    for msg in chat_history[-5:]:
         
         if msg.get("role") == "user":
             messages.append(HumanMessage(content=msg["content"]))

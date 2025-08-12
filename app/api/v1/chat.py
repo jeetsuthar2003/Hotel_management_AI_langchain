@@ -1,7 +1,7 @@
 from fastapi import APIRouter, HTTPException, status, BackgroundTasks
 from pydantic import BaseModel
 from typing import Dict, Any, Optional
-from app.agents.conci_agent import get_concierge_agent, convert_chat_history_to_messages
+from app.agents.conci_agent import get_concierge_agent, convert_chat_history_to_messages, process_user_query_with_rag
 from app.config.database import get_firebase_db
 from app.utils.timing import (
     start_request_timing, 
@@ -129,24 +129,34 @@ async def chat_endpoint(request: ChatRequest, background_tasks: BackgroundTasks)
         # Set the conci_id in context for tools to access
         current_conci_id.set(request.conci_id)
         
-        # Get the concierge agent
-        agent_executor = get_concierge_agent()
-        
         # Get chat history asynchronously
         chat_history = await get_chat_history_async(request.conci_id)
         
-        # Convert chat history to proper LangChain message format
-        formatted_chat_history = convert_chat_history_to_messages(chat_history)
-        
-        # Process the message through the agent with timing
+        # Process the message through the RAG-integrated agent with timing
         with time_agent_execution():
-            response = agent_executor.invoke({
-                "input": request.message,
-                "chat_history": formatted_chat_history
-            })
+            # Use the new RAG-integrated agent processing
+            rag_result = await process_user_query_with_rag(
+                user_input=request.message,
+                conci_id=request.conci_id,
+                chat_history=chat_history
+            )
+        
+        # Check if RAG processing was successful
+        if not rag_result["success"]:
+            logging.error(f"RAG agent processing failed: {rag_result.get('error', 'Unknown error')}")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Agent processing failed: {rag_result.get('error', 'Unknown error')}"
+            )
         
         # Extract the response text
-        agent_response = response.get("output", "I apologize, but I couldn't process your request.")
+        agent_response = rag_result.get("response", "I apologize, but I couldn't process your request.")
+        
+        # Log RAG context usage
+        if rag_result.get("rag_context_used"):
+            logging.info(f"✅ RAG context was used for query: '{request.message}'")
+        else:
+            logging.info(f"ℹ️ No RAG context found for query: '{request.message}'")
         
         # Prepare updated chat history
         if chat_history is None:
@@ -155,18 +165,15 @@ async def chat_endpoint(request: ChatRequest, background_tasks: BackgroundTasks)
         # Append the user's message
         chat_history.append({"role": "user", "content": request.message})
 
-        # Create the assistant's message, including any tool calls
-        assistant_message = {"role": "assistant", "content": agent_response}
-        
-        if 'intermediate_steps' in response and response['intermediate_steps']:
-            tool_calls = []
-            for action, observation in response['intermediate_steps']:
-                tool_calls.append({
-                    "name": action.tool,
-                    "arguments": action.tool_input,
-                    "output": observation
-                })
-            assistant_message['tool_calls'] = tool_calls
+        # Create the assistant's message
+        # Note: The new RAG function doesn't return intermediate_steps in the same format
+        # We'll create a simpler assistant message for now
+        assistant_message = {
+            "role": "assistant", 
+            "content": agent_response,
+            "rag_context_used": rag_result.get("rag_context_used", False),
+            "metadata": rag_result.get("metadata", {})
+        }
         
         chat_history.append(assistant_message)
         
