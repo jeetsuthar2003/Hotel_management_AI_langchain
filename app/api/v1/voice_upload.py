@@ -275,7 +275,7 @@ async def upload_voice(
         
         try:
             # Check if we have ElevenLabs API key available
-            elevenlabs_api_key = "sk_a3c684554b4a6761540bc4f03827af541efafc7c45b81cb9"
+            elevenlabs_api_key = "sk_9e8517f7ae13c0a37f0bdd60b62378f30713a52a2ebe7325"
             
             if elevenlabs_api_key and response_text and len(response_text.strip()) > 0:
                 # Generate unique filename for TTS (WAV format)
@@ -309,6 +309,9 @@ async def upload_voice(
                     # Load MP3 and convert to WAV
                     audio_segment = AudioSegment.from_mp3(temp_mp3_path)
                     
+                    # Force to 16kHz mono 16-bit PCM
+                    audio_segment = audio_segment.set_frame_rate(16000).set_channels(1).set_sample_width(2)
+
                     # Export as WAV
                     tts_filepath = os.path.join(GENERATED_SPEECH_DIR, tts_filename)
                     audio_segment.export(tts_filepath, format="wav")

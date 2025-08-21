@@ -1,67 +1,104 @@
+#include <Arduino.h>
 #include <driver/i2s.h>
 #include <SPIFFS.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 
-#define I2S_WS 15
-#define I2S_SD 13
-#define I2S_SCK 2
-#define I2S_PORT I2S_NUM_0
+// --- NeoPixel LED Configuration ---
+#include <Adafruit_NeoPixel.h>
+#define LED_PIN 48
+#define NUMPIXELS 1
+Adafruit_NeoPixel pixel(NUMPIXELS, LED_PIN, NEO_GRB + NEO_KHZ800);
+
+// --- Microphone I2S Configuration ---
+// These pins are for the INMP441 microphone input.
+#define I2S_WS_MIC 4
+#define I2S_SCK_MIC 5
+#define I2S_SD_MIC 6
+#define I2S_PORT_MIC I2S_NUM_0 // I2S Port for the microphone
 #define I2S_SAMPLE_RATE (16000)
 #define I2S_SAMPLE_BITS (16)
-#define I2S_READ_LEN (1024)  // Smaller chunks for better consistency
-#define RECORD_TIME (5)  // Exactly 5 seconds
+#define I2S_READ_LEN (16 * 1024)
+#define RECORD_TIME (7) // Exactly 7 seconds
 #define I2S_CHANNEL_NUM (1)
 #define FLASH_RECORD_SIZE (I2S_CHANNEL_NUM * I2S_SAMPLE_RATE * I2S_SAMPLE_BITS / 8 * RECORD_TIME)
 
+// --- Amplifier I2S Configuration ---
+// These pins are for the MAX98357A audio amplifier playback.
+#define I2S_AMP_LRC   40 // Left/Right Clock (Word Select)
+#define I2S_AMP_BCLK  39 // Bit Clock
+#define I2S_AMP_DOUT  38 // Data Out
+#define I2S_AMP_PORT  I2S_NUM_1 // I2S Port for the audio amplifier
+#define I2S_AMP_SAMPLE_RATE (16000)
+#define I2S_AMP_BITS (16)
+#define I2S_AMP_READ_LEN (1024) // Buffer size for playing back audio
+
+// --- Button Configuration ---
+#define BUTTON_PIN 1
+
+// Global variables and semaphores
 bool isWIFIConnected;
+bool isSystemBusy = false; // New flag to prevent button press during operations
 SemaphoreHandle_t recordSemaphore;
 
 // Network credentials and server info
-const char *ssid = "Jeet";
-const char *password = "sfvn1587";
-const char *serverUrl = "https://ef7ab67679de.ngrok-free.app/api/v1/voice_upload/voice_upload";
+const char *ssid = "DIGISOL_ABS ";
+const char *password = "Gangaram#1947";
+const char *serverUrl = "https://ef7ab67679de.ngrok-free.app"; // Base URL for the server
 const char *conci_id = "001";
+const char* tempWavFilePath = "/temp_audio.wav";
 
 // Function prototypes
-void i2sInit();
+void i2sInitMic();
+void i2sInitAmp();
 void recordAndUploadAudio(void *arg);
-void serialMonitorTask(void *pvParameters);
+void buttonTask(void *pvParameters);
 void i2s_adc_data_scale(uint8_t * d_buff, uint8_t* s_buff, uint32_t len);
 void createWavHeader(byte *header, int wavSize);
 void wifiConnect(void *pvParameters);
 void cleanupSPIFFS();
+void playWavFromUrl(const char* url);
+
+// NeoPixel animation functions
+void turn_led_off();
+
 
 void setup() {
     Serial.begin(115200);
-    delay(2000);  // Longer delay for proper initialization
-    
+    delay(2000);
+
     Serial.println("ESP32 Voice Recorder Starting...");
     Serial.printf("Target recording size: %d bytes\n", FLASH_RECORD_SIZE);
+
+    // Initialize NeoPixel
+    pixel.begin();
+    turn_led_off();
     
-    // Create binary semaphore
+    // --- Configure button pin ---
+    pinMode(BUTTON_PIN, INPUT_PULLUP);
+    
     recordSemaphore = xSemaphoreCreateBinary();
     if (recordSemaphore == NULL) {
         Serial.println("Failed to create semaphore");
         return;
     }
 
-    // Initialize SPIFFS with format if needed
     if (!SPIFFS.begin(true)) {
         Serial.println("SPIFFS init failed!");
         return;
     }
     Serial.println("SPIFFS initialized successfully");
-    
-    // Clean up any old files
+
     cleanupSPIFFS();
     
-    i2sInit();
+    // --- Initialize I2S for the microphone and amplifier separately ---
+    i2sInitMic();
+    i2sInitAmp();
 
-    // Create tasks with proper error handling
     BaseType_t result1 = xTaskCreatePinnedToCore(wifiConnect, "wifi_Connect", 4096, NULL, 2, NULL, 0);
-    BaseType_t result2 = xTaskCreatePinnedToCore(serialMonitorTask, "serial_Monitor_Task", 2048, NULL, 1, NULL, 1);
+    BaseType_t result2 = xTaskCreatePinnedToCore(buttonTask, "button_Task", 2048, NULL, 1, NULL, 1);
     BaseType_t result3 = xTaskCreatePinnedToCore(recordAndUploadAudio, "record_Upload", 12288, NULL, 3, NULL, 1);
     
     if (result1 != pdPASS || result2 != pdPASS || result3 != pdPASS) {
@@ -70,79 +107,107 @@ void setup() {
         Serial.println("All tasks created successfully");
     }
     
-    Serial.println("System ready. Type 'record' to start recording.");
+    Serial.println("System ready. Press the button to start recording.");
 }
 
 void loop() {
-    vTaskDelay(1000 / portTICK_PERIOD_MS);
+    // With this approach, the main loop can be empty as tasks handle everything.
+    vTaskDelay(1);
 }
 
 void cleanupSPIFFS() {
     Serial.println("Cleaning up SPIFFS...");
     
-    // Remove any old temp files
-    SPIFFS.remove("/temp_audio.wav");
-    SPIFFS.remove("/recording.wav");
+    SPIFFS.remove(tempWavFilePath);
     
-    // Show SPIFFS info
     Serial.printf("SPIFFS Total: %d bytes\n", SPIFFS.totalBytes());
     Serial.printf("SPIFFS Used: %d bytes\n", SPIFFS.usedBytes());
     Serial.printf("SPIFFS Free: %d bytes\n", SPIFFS.totalBytes() - SPIFFS.usedBytes());
     
-    // If very low space, format SPIFFS
     size_t freeSpace = SPIFFS.totalBytes() - SPIFFS.usedBytes();
-    if (freeSpace < 100000) {  // Less than 100KB free
+    if (freeSpace < (FLASH_RECORD_SIZE + 100000)) {
         Serial.println("Low SPIFFS space, formatting...");
         SPIFFS.format();
         Serial.println("SPIFFS formatted");
     }
 }
 
-void i2sInit() {
-    Serial.println("Initializing I2S...");
+void i2sInitMic() {
+    Serial.println("Initializing I2S for microphone...");
     
     i2s_config_t i2s_config = {
         .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX),
         .sample_rate = I2S_SAMPLE_RATE,
         .bits_per_sample = i2s_bits_per_sample_t(I2S_SAMPLE_BITS),
         .channel_format = I2S_CHANNEL_FMT_ONLY_LEFT,
-        .communication_format = i2s_comm_format_t(I2S_COMM_FORMAT_I2S | I2S_COMM_FORMAT_I2S_MSB),
+        .communication_format = (i2s_comm_format_t)(I2S_COMM_FORMAT_I2S | I2S_COMM_FORMAT_I2S_MSB),
         .intr_alloc_flags = 0,  // Default interrupt allocation
         .dma_buf_count = 8,     // More buffers for stability
         .dma_buf_len = 1024,    // Larger DMA buffers
         .use_apll = 1
     };
     
-    esp_err_t err = i2s_driver_install(I2S_PORT, &i2s_config, 0, NULL);
+    esp_err_t err = i2s_driver_install(I2S_PORT_MIC, &i2s_config, 0, NULL);
     if (err != ESP_OK) {
-        Serial.printf("I2S driver install failed: %s\n", esp_err_to_name(err));
+        Serial.printf("I2S mic driver install failed: %s\n", esp_err_to_name(err));
         return;
     }
     
     const i2s_pin_config_t pin_config = {
-        .bck_io_num = I2S_SCK,
-        .ws_io_num = I2S_WS,
-        .data_out_num = -1,
-        .data_in_num = I2S_SD
+        .bck_io_num = I2S_SCK_MIC,
+        .ws_io_num = I2S_WS_MIC,
+        .data_out_num = -1, // Not used for a microphone
+        .data_in_num = I2S_SD_MIC
     };
     
-    err = i2s_set_pin(I2S_PORT, &pin_config);
+    err = i2s_set_pin(I2S_PORT_MIC, &pin_config);
     if (err != ESP_OK) {
-        Serial.printf("I2S set pin failed: %s\n", esp_err_to_name(err));
+        Serial.printf("I2S mic set pin failed: %s\n", esp_err_to_name(err));
         return;
     }
     
-    // Test I2S by reading some data
-    char test_buffer[1024];
-    size_t bytes_read;
-    err = i2s_read(I2S_PORT, test_buffer, sizeof(test_buffer), &bytes_read, 1000);
-    if (err == ESP_OK && bytes_read > 0) {
-        Serial.printf("I2S test successful - read %d bytes\n", bytes_read);
-    } else {
-        Serial.printf("I2S test failed: %s, bytes_read: %d\n", esp_err_to_name(err), bytes_read);
+    Serial.println("I2S microphone initialized successfully");
+}
+
+void i2sInitAmp() {
+    Serial.println("Initializing I2S for amplifier...");
+    
+    i2s_config_t i2s_config = {
+        .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX),
+        .sample_rate = I2S_AMP_SAMPLE_RATE,
+        .bits_per_sample = i2s_bits_per_sample_t(I2S_AMP_BITS),
+        // Changed to mono (only left channel) since MAX98357A is a mono amplifier
+        .channel_format = I2S_CHANNEL_FMT_ONLY_LEFT,
+        .communication_format = I2S_COMM_FORMAT_STAND_I2S,
+        .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
+        .dma_buf_count = 8,
+        .dma_buf_len = I2S_AMP_READ_LEN,
+        .use_apll = false,
+        .tx_desc_auto_clear = true,
+        .fixed_mclk = 0
+    };
+    
+    i2s_pin_config_t pin_config = {
+        .bck_io_num = I2S_AMP_BCLK,
+        .ws_io_num = I2S_AMP_LRC,
+        .data_out_num = I2S_AMP_DOUT,
+        .data_in_num = I2S_PIN_NO_CHANGE
+    };
+    
+    esp_err_t err = i2s_driver_install(I2S_AMP_PORT, &i2s_config, 0, NULL);
+    if (err != ESP_OK) {
+        Serial.printf("I2S amp driver install failed: %s\n", esp_err_to_name(err));
+        return;
     }
     
-    Serial.println("I2S initialized successfully");
+    err = i2s_set_pin(I2S_AMP_PORT, &pin_config);
+    if (err != ESP_OK) {
+        Serial.printf("I2S amp set pin failed: %s\n", esp_err_to_name(err));
+        return;
+    }
+    
+    i2s_zero_dma_buffer(I2S_AMP_PORT);
+    Serial.println("I2S amplifier initialized successfully");
 }
 
 void i2s_adc_data_scale(uint8_t * d_buff, uint8_t* s_buff, uint32_t len) {
@@ -156,14 +221,14 @@ void i2s_adc_data_scale(uint8_t * d_buff, uint8_t* s_buff, uint32_t len) {
 }
 
 void createWavHeader(byte *header, int wavSize) {
-    // Clear header first
+    // This function creates a valid WAV header for 16-bit mono PCM audio.
     memset(header, 0, 44);
     
     // RIFF Header
     header[0] = 'R'; header[1] = 'I'; header[2] = 'F'; header[3] = 'F';
     
     // File size (total file size - 8 bytes)
-    uint32_t fileSize = wavSize + 36;  // 44 - 8 = 36
+    uint32_t fileSize = wavSize + 36;
     header[4] = fileSize & 0xFF;
     header[5] = (fileSize >> 8) & 0xFF;
     header[6] = (fileSize >> 16) & 0xFF;
@@ -215,32 +280,37 @@ void createWavHeader(byte *header, int wavSize) {
     header[42] = (wavSize >> 16) & 0xFF;
     header[43] = (wavSize >> 24) & 0xFF;
     
-    Serial.println("WAV header created with proper PCM format");
+    Serial.println("WAV header created successfully");
 }
 
 void recordAndUploadAudio(void *arg) {
     while (true) {
-        // Wait for recording command
         if (xSemaphoreTake(recordSemaphore, portMAX_DELAY) == pdTRUE) {
+            // Set the busy flag to prevent new recordings
+            isSystemBusy = true;
+            
             if (!isWIFIConnected) {
                 Serial.println("WiFi not connected, skipping recording");
+                isSystemBusy = false; // Reset flag
                 continue;
             }
 
-            Serial.println("=== Starting 5-second audio recording ===");
+            Serial.println("=== Starting 7-second audio recording ===");
+
+            // --- LED ANIMATION: Turn on solid blue for recording ---
+            pixel.setPixelColor(0, pixel.Color(0, 0, 255));
+            pixel.show();
             
-            // Check SPIFFS space before recording
             size_t freeSpace = SPIFFS.totalBytes() - SPIFFS.usedBytes();
-            size_t requiredSpace = FLASH_RECORD_SIZE + 1000; // Add some buffer
+            size_t requiredSpace = FLASH_RECORD_SIZE + 1000;
             
             if (freeSpace < requiredSpace) {
                 Serial.printf("ERROR: Not enough SPIFFS space. Free: %d, Required: %d\n", freeSpace, requiredSpace);
-                Serial.println("Cleaning up SPIFFS...");
                 cleanupSPIFFS();
+                isSystemBusy = false; // Reset flag
                 continue;
             }
             
-            // Memory allocation with error checking
             char *i2s_read_buff = (char *)malloc(I2S_READ_LEN);
             uint8_t *scaled_buff = (uint8_t *)malloc(I2S_READ_LEN);
             
@@ -248,17 +318,16 @@ void recordAndUploadAudio(void *arg) {
                 Serial.println("ERROR: Memory allocation failed!");
                 if (i2s_read_buff) free(i2s_read_buff);
                 if (scaled_buff) free(scaled_buff);
+                isSystemBusy = false; // Reset flag
                 continue;
             }
             
-            // Clean up any existing temp file
-            SPIFFS.remove("/temp_audio.wav");
+            SPIFFS.remove(tempWavFilePath);
             
-            // Create temporary file for recording with retry
             File tempFile;
             int file_attempts = 0;
             while (file_attempts < 3) {
-                tempFile = SPIFFS.open("/temp_audio.wav", FILE_WRITE);
+                tempFile = SPIFFS.open(tempWavFilePath, FILE_WRITE);
                 if (tempFile) {
                     break;
                 }
@@ -274,12 +343,12 @@ void recordAndUploadAudio(void *arg) {
                 Serial.println("ERROR: Failed to create temp file after 3 attempts");
                 free(i2s_read_buff);
                 free(scaled_buff);
+                isSystemBusy = false; // Reset flag
                 continue;
             }
             
             Serial.println("Temp file created successfully");
             
-            // Create and write proper WAV header
             byte header[44];
             createWavHeader(header, FLASH_RECORD_SIZE);
             
@@ -287,17 +356,17 @@ void recordAndUploadAudio(void *arg) {
             if (headerWritten != 44) {
                 Serial.printf("ERROR: Failed to write complete WAV header, wrote %d/44 bytes\n", headerWritten);
                 tempFile.close();
-                SPIFFS.remove("/temp_audio.wav");
+                SPIFFS.remove(tempWavFilePath);
                 free(i2s_read_buff);
                 free(scaled_buff);
+                isSystemBusy = false; // Reset flag
                 continue;
             }
             
-            // Clear I2S buffer thoroughly
             Serial.println("Clearing I2S buffers...");
             size_t bytes_read;
             for (int i = 0; i < 20; i++) {
-                esp_err_t result = i2s_read(I2S_PORT, (void *)i2s_read_buff, I2S_READ_LEN, &bytes_read, 50);
+                esp_err_t result = i2s_read(I2S_PORT_MIC, (void *)i2s_read_buff, I2S_READ_LEN, &bytes_read, 50);
                 if (result != ESP_OK) {
                     Serial.printf("I2S clear error: %s\n", esp_err_to_name(result));
                 }
@@ -306,68 +375,47 @@ void recordAndUploadAudio(void *arg) {
             
             Serial.println("*** Starting Audio Recording ***");
             
-            // Calculate exact timing for 5 seconds
             uint32_t start_time = millis();
-            uint32_t target_duration = RECORD_TIME * 1000; // 5000ms
-            uint32_t total_audio_bytes = 0;
-            uint32_t successful_reads = 0;
-            uint32_t failed_reads = 0;
+            uint32_t target_duration = RECORD_TIME * 1000;
             
-            // Record for exactly 5 seconds with improved timing
             while ((millis() - start_time) < target_duration) {
-                // Read audio data with longer timeout
-                esp_err_t result = i2s_read(I2S_PORT, (void *)i2s_read_buff, I2S_READ_LEN, &bytes_read, 100);
+                esp_err_t result = i2s_read(I2S_PORT_MIC, (void *)i2s_read_buff, I2S_READ_LEN, &bytes_read, 100);
                 
                 if (result == ESP_OK && bytes_read > 0) {
-                    // Scale the audio data properly
+                    // I2S_ADC_DAC mode produces 12-bit audio. The i2s_adc_data_scale function
+                    // converts this to a proper 16-bit PCM format for the WAV file.
                     i2s_adc_data_scale(scaled_buff, (uint8_t *)i2s_read_buff, bytes_read);
                     
-                    // Write to temp file with verification
                     size_t written = tempFile.write(scaled_buff, bytes_read);
-                    if (written == bytes_read) {
-                        total_audio_bytes += bytes_read;
-                        successful_reads++;
-                    } else {
+                    if (written != bytes_read) {
                         Serial.printf("Write error: wrote %d/%d bytes\n", written, bytes_read);
-                        failed_reads++;
                     }
                 } else {
-                    failed_reads++;
                     if (result != ESP_OK) {
                         Serial.printf("I2S read error: %s\n", esp_err_to_name(result));
                     }
-                    // Small delay to prevent overwhelming the I2S
                     vTaskDelay(2 / portTICK_PERIOD_MS);
                 }
                 
-                // Print progress every 1000ms
-                uint32_t elapsed = millis() - start_time;
-                if (elapsed % 1000 < 20) {
-                    float progress = (float)elapsed / target_duration * 100.0;
-                    Serial.printf("Recording: %.1f%% (Time: %dms, Bytes: %d, Reads: %d/%d)\n", 
-                                progress, elapsed, total_audio_bytes, successful_reads, successful_reads + failed_reads);
-                }
-                
-                // Yield to other tasks briefly
                 vTaskDelay(1);
             }
             
-            // Ensure file is properly closed and synced
             tempFile.flush();
             tempFile.close();
             
             uint32_t actual_duration = millis() - start_time;
             Serial.printf("*** Recording Complete ***\n");
             Serial.printf("Duration: %dms (Target: %dms)\n", actual_duration, target_duration);
-            Serial.printf("Audio bytes recorded: %d (Expected: ~%d)\n", total_audio_bytes, FLASH_RECORD_SIZE);
-            Serial.printf("Successful/Failed reads: %d/%d\n", successful_reads, failed_reads);
+
+            // --- LED ANIMATION: Turn off LED when recording stops ---
+            turn_led_off();
             
-            // Verify file exists and has reasonable size
-            File verifyFile = SPIFFS.open("/temp_audio.wav", FILE_READ);
+            File verifyFile = SPIFFS.open(tempWavFilePath, FILE_READ);
             if (!verifyFile) {
                 Serial.println("ERROR: Temp file not found after recording");
                 free(i2s_read_buff);
                 free(scaled_buff);
+                isSystemBusy = false; // Reset flag
                 continue;
             }
             
@@ -376,57 +424,35 @@ void recordAndUploadAudio(void *arg) {
             
             Serial.printf("File size: %d bytes\n", fileSize);
             
-            // Check if we have enough audio data (at least 1 second worth + header)
-            size_t minimum_size = 44 + (I2S_SAMPLE_RATE * 2 * 1); // Header + 1 second of 16-bit mono audio
+            size_t minimum_size = 44 + (I2S_SAMPLE_RATE * 2 * 1);
             if (fileSize < minimum_size) {
                 Serial.printf("ERROR: File too small (%d bytes), need at least %d bytes\n", fileSize, minimum_size);
                 Serial.println("Possible I2S microphone connection issue!");
-                SPIFFS.remove("/temp_audio.wav");
+                SPIFFS.remove(tempWavFilePath);
                 free(i2s_read_buff);
                 free(scaled_buff);
+                isSystemBusy = false; // Reset flag
                 continue;
-            }
-            
-            // Verify the WAV header integrity
-            File headerCheckFile = SPIFFS.open("/temp_audio.wav", FILE_READ);
-            if (headerCheckFile) {
-                byte checkHeader[44];
-                size_t headerRead = headerCheckFile.read(checkHeader, 44);
-                headerCheckFile.close();
-                
-                if (headerRead == 44 && 
-                    checkHeader[0] == 'R' && checkHeader[1] == 'I' && checkHeader[2] == 'F' && checkHeader[3] == 'F' &&
-                    checkHeader[8] == 'W' && checkHeader[9] == 'A' && checkHeader[10] == 'V' && checkHeader[11] == 'E') {
-                    Serial.println("WAV header verified successfully");
-                } else {
-                    Serial.println("ERROR: WAV header corruption detected");
-                    SPIFFS.remove("/temp_audio.wav");
-                    free(i2s_read_buff);
-                    free(scaled_buff);
-                    continue;
-                }
             }
             
             Serial.println("File size acceptable - proceeding with upload");
             
-            // Setup HTTP client with better error handling
+            WiFiClientSecure client;
             HTTPClient http;
-            String fullUrl = String(serverUrl) + "?conci_id=" + String(conci_id);
-            
-            // Configure HTTP client for HTTPS
-            http.begin(fullUrl);
+            String fullUploadUrl = String(serverUrl) + "/api/v1" + "/voice_upload/voice_upload?conci_id=" + String(conci_id);
+            client.setInsecure();
+            http.begin(client, fullUploadUrl);
             http.addHeader("Content-Type", "audio/wav");
             http.addHeader("User-Agent", "ESP32-AudioUploader/1.0");
-            http.setTimeout(45000);  // 45 second timeout
-            http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+            http.setTimeout(45000);
             
-            // Upload the file
-            File uploadFile = SPIFFS.open("/temp_audio.wav", FILE_READ);
+            File uploadFile = SPIFFS.open(tempWavFilePath, FILE_READ);
             if (!uploadFile) {
                 Serial.println("ERROR: Failed to open temp file for upload");
                 free(i2s_read_buff);
                 free(scaled_buff);
                 http.end();
+                isSystemBusy = false; // Reset flag
                 continue;
             }
             
@@ -444,19 +470,32 @@ void recordAndUploadAudio(void *arg) {
                 Serial.println("==================== Server Response ====================");
                 Serial.println(response);
 
-                // Parse JSON response
                 StaticJsonDocument<2048> doc;
                 DeserializationError error = deserializeJson(doc, response);
 
                 if (!error) {
                     const char* transcribed_text = doc["transcribed_text"];
                     const char* chat_response = doc["chat_response"];
+                    const char* tts_audio_url = doc["tts_audio_url"];
 
                     Serial.println("----------------------------------------------------------");
                     Serial.printf("Transcribed: %s\n", transcribed_text ? transcribed_text : "N/A");
                     Serial.println("----------------------------------------------------------");
                     Serial.printf("AI Response: %s\n", chat_response ? chat_response : "N/A");
                     Serial.println("----------------------------------------------------------");
+                    
+                    if (tts_audio_url) {
+                        Serial.println("Playing audio response from server...");
+                        String fullAudioUrl = String(serverUrl) + "/api/v1" + String(tts_audio_url);
+                        Serial.printf("Audio URL: %s\n", fullAudioUrl.c_str());
+                        
+                        playWavFromUrl(fullAudioUrl.c_str());
+                        
+                        Serial.println("Audio playback finished.");
+                    } else {
+                        Serial.println("No audio URL found in server response.");
+                    }
+                    
                 } else {
                     Serial.printf("JSON Parse Error: %s\n", error.f_str());
                 }
@@ -479,104 +518,143 @@ void recordAndUploadAudio(void *arg) {
                 Serial.println("- Verify server is running");
             }
             
-            // Cleanup
             uploadFile.close();
-            SPIFFS.remove("/temp_audio.wav");
+            SPIFFS.remove(tempWavFilePath);
+            http.end();
+
             free(i2s_read_buff);
             free(scaled_buff);
-            http.end();
             
-            uint32_t total_time = millis() - start_time;
+            uint32_t total_time = millis() - upload_start;
             Serial.printf("Total operation time: %dms\n", total_time);
             Serial.println("=== Ready for next recording ===\n");
+
+            // Reset the busy flag after all operations are complete
+            isSystemBusy = false;
         }
         
-        // Small delay before checking semaphore again
         vTaskDelay(100 / portTICK_PERIOD_MS);
     }
 }
 
-void serialMonitorTask(void *pvParameters) {
-    String input;
-    while (true) {
-        if (Serial.available() > 0) {
-            input = Serial.readStringUntil('\n');
-            input.trim();
+void playWavFromUrl(const char* url) {
+    WiFiClientSecure client;
+    client.setInsecure();
+    HTTPClient http;
+    http.begin(client, url);
+
+    int httpCode = http.GET();
+    if (httpCode == HTTP_CODE_OK) {
+        WiFiClient *stream = http.getStreamPtr();
+        
+        // Read Content-Length to determine total file size
+        int totalBytes = http.getSize();
+        if (totalBytes <= 0) {
+            Serial.println("Error: Cannot get content length from server.");
+            http.end();
+            return;
+        }
+
+        Serial.printf("Downloading audio file of size: %d bytes\n", totalBytes);
+
+        // --- LED ANIMATION: Start green random blinking for playback ---
+        unsigned long lastMillis = 0;
+        unsigned int blinkDelay = 100;
+        bool ledOn = false;
+        
+        uint8_t buffer[I2S_AMP_READ_LEN];
+        size_t bytesRead;
+        size_t totalBytesRead = 0;
+
+        // Skip the 44-byte WAV header first
+        if (totalBytes > 44) {
+            stream->readBytes(buffer, 44);
+            totalBytesRead += 44;
+            Serial.println("WAV header skipped successfully.");
+        } else {
+            Serial.println("Error: File is too small to be a valid WAV.");
+            http.end();
+            return;
+        }
+
+        Serial.println("Starting audio playback...");
+        while (totalBytesRead < totalBytes) {
+            size_t availableBytes = stream->available();
+            if (availableBytes > 0) {
+                size_t toRead = min(availableBytes, sizeof(buffer));
+                bytesRead = stream->read(buffer, toRead);
+                if (bytesRead > 0) {
+                    size_t bytesWritten;
+                    i2s_write(I2S_AMP_PORT, buffer, bytesRead, &bytesWritten, portMAX_DELAY);
+                    totalBytesRead += bytesRead;
+                }
+            }
+
+            // Non-blocking LED animation logic
+            if (millis() - lastMillis > blinkDelay) {
+              if (ledOn) {
+                pixel.setPixelColor(0, pixel.Color(0, 0, 0)); // Turn off
+                ledOn = false;
+              } else {
+                uint8_t brightness = random(50, 255);
+                pixel.setPixelColor(0, pixel.Color(0, brightness, 0)); // Turn on with random brightness
+                ledOn = true;
+              }
+              pixel.show();
+              lastMillis = millis();
+              blinkDelay = random(50, 200); // Random delay for next blink
+            }
             
-            if (input.equalsIgnoreCase("record")) {
-                Serial.println(">>> Command 'record' received <<<");
-                
-                // Check if semaphore is available (not stuck)
-                if (uxSemaphoreGetCount(recordSemaphore) == 0) {
-                    Serial.println("Starting new recording...");
+            vTaskDelay(1); // Small delay to yield to other tasks
+        }
+        
+        // --- LED ANIMATION: Turn off LED after playback ---
+        turn_led_off();
+        
+    } else {
+        Serial.printf("HTTP GET failed for audio, error: %s\n", http.errorToString(httpCode).c_str());
+    }
+    http.end();
+}
+
+// --- New button task for triggering recording ---
+void buttonTask(void *pvParameters) {
+    bool lastButtonState = HIGH;
+    bool currentButtonState;
+    unsigned long lastDebounceTime = 0;
+    const unsigned long debounceDelay = 50;
+    
+    while (true) {
+        currentButtonState = digitalRead(BUTTON_PIN);
+        
+        if (currentButtonState != lastButtonState) {
+            lastDebounceTime = millis();
+        }
+        
+        if ((millis() - lastDebounceTime) > debounceDelay) {
+            if (currentButtonState == LOW) { // Button is pressed
+                if (!isSystemBusy) { // Only trigger if the system is not busy
+                    Serial.println(">>> Button pressed - initiating recording <<<");
                     xSemaphoreGive(recordSemaphore);
+                    isSystemBusy = true; // Immediately set busy flag
                 } else {
-                    Serial.println("Recording already in progress or semaphore stuck");
+                    Serial.println("System is busy, ignoring button press.");
                 }
-                
-            } else if (input.equalsIgnoreCase("status")) {
-                Serial.printf("WiFi: %s\n", isWIFIConnected ? "Connected" : "Disconnected");
-                if (isWIFIConnected) {
-                    Serial.printf("IP Address: %s\n", WiFi.localIP().toString().c_str());
-                    Serial.printf("Signal Strength: %d dBm\n", WiFi.RSSI());
-                }
-                Serial.printf("Free Heap: %d bytes\n", ESP.getFreeHeap());
-                Serial.printf("Semaphore Count: %d\n", uxSemaphoreGetCount(recordSemaphore));
-                
-                // Show SPIFFS info
-                Serial.printf("SPIFFS Total: %d bytes\n", SPIFFS.totalBytes());
-                Serial.printf("SPIFFS Used: %d bytes\n", SPIFFS.usedBytes());
-                Serial.printf("SPIFFS Free: %d bytes\n", SPIFFS.totalBytes() - SPIFFS.usedBytes());
-                
-                // Test I2S
-                Serial.println("Testing I2S...");
-                char test_buffer[1024];
-                size_t bytes_read;
-                esp_err_t result = i2s_read(I2S_PORT, test_buffer, sizeof(test_buffer), &bytes_read, 1000);
-                Serial.printf("I2S test: %s, bytes_read: %d\n", esp_err_to_name(result), bytes_read);
-                
-            } else if (input.equalsIgnoreCase("test")) {
-                Serial.println("Testing microphone for 2 seconds...");
-                char *test_buff = (char *)malloc(1024);
-                if (test_buff) {
-                    size_t total_bytes = 0;
-                    uint32_t start = millis();
-                    while ((millis() - start) < 2000) {
-                        size_t bytes_read;
-                        esp_err_t result = i2s_read(I2S_PORT, test_buff, 1024, &bytes_read, 100);
-                        if (result == ESP_OK) {
-                            total_bytes += bytes_read;
-                        }
-                        vTaskDelay(10);
-                    }
-                    Serial.printf("Microphone test: %d bytes in 2 seconds\n", total_bytes);
-                    free(test_buff);
-                } else {
-                    Serial.println("Failed to allocate test buffer");
-                }
-                
-            } else if (input.equalsIgnoreCase("clean")) {
-                Serial.println("Cleaning SPIFFS...");
-                cleanupSPIFFS();
-                
-            } else if (input.equalsIgnoreCase("format")) {
-                Serial.println("Formatting SPIFFS...");
-                SPIFFS.format();
-                Serial.println("SPIFFS formatted");
-                
-            } else if (input.equalsIgnoreCase("reset")) {
-                Serial.println("Resetting system...");
-                ESP.restart();
-            } else if (input.length() > 0) {
-                Serial.println("Available commands: record, status, test, clean, format, reset");
             }
         }
-        vTaskDelay(100 / portTICK_PERIOD_MS);
+        
+        lastButtonState = currentButtonState;
+        vTaskDelay(10 / portTICK_PERIOD_MS);
     }
 }
 
 void wifiConnect(void *pvParameters) {
     isWIFIConnected = false;
+    
+    // --- LED ANIMATION: Start yellow blinking for connecting ---
+    unsigned long lastMillis = 0;
+    bool ledState = false;
+    
     WiFi.begin(ssid, password);
     Serial.print("Connecting to WiFi");
     
@@ -584,33 +662,44 @@ void wifiConnect(void *pvParameters) {
     while (WiFi.status() != WL_CONNECTED && attempts < 60) {
         vTaskDelay(500 / portTICK_PERIOD_MS);
         Serial.print(".");
+
+        if (millis() - lastMillis > 500) {
+            if (ledState) {
+                pixel.setPixelColor(0, pixel.Color(50, 50, 0)); // Dim yellow
+            } else {
+                pixel.setPixelColor(0, pixel.Color(0, 0, 0)); // Off
+            }
+            pixel.show();
+            ledState = !ledState;
+            lastMillis = millis();
+        }
+
         attempts++;
     }
     
     if (WiFi.status() == WL_CONNECTED) {
         Serial.println("\nWiFi connected successfully!");
+        turn_led_off(); // Turn off LED once connected
         Serial.printf("IP Address: %s\n", WiFi.localIP().toString().c_str());
         Serial.printf("Signal Strength: %d dBm\n", WiFi.RSSI());
         Serial.printf("Free Heap: %d bytes\n", ESP.getFreeHeap());
         isWIFIConnected = true;
     } else {
         Serial.println("\nWiFi connection failed. Restarting...");
+        turn_led_off();
         ESP.restart();
     }
     
-    // Monitor WiFi connection
     while (true) {
         if (WiFi.status() != WL_CONNECTED) {
             Serial.println("WiFi disconnected, attempting reconnection...");
             isWIFIConnected = false;
             WiFi.reconnect();
-            
-            int reconnect_attempts = 0;
-            while (WiFi.status() != WL_CONNECTED && reconnect_attempts < 20) {
+            int reconnect_attempts = 20;
+            while (WiFi.status() != WL_CONNECTED && reconnect_attempts > 0) {
                 vTaskDelay(500 / portTICK_PERIOD_MS);
-                reconnect_attempts++;
+                reconnect_attempts--;
             }
-            
             if (WiFi.status() == WL_CONNECTED) {
                 Serial.println("WiFi reconnected!");
                 isWIFIConnected = true;
@@ -619,6 +708,15 @@ void wifiConnect(void *pvParameters) {
                 ESP.restart();
             }
         }
-        vTaskDelay(5000 / portTICK_PERIOD_MS);  // Check every 5 seconds
+        vTaskDelay(5000 / portTICK_PERIOD_MS);
     }
+}
+
+
+// --- New NeoPixel Animation Functions ---
+
+// Turns off the LED and updates the pixel.
+void turn_led_off() {
+  pixel.setPixelColor(0, pixel.Color(0, 0, 0));
+  pixel.show();
 }
