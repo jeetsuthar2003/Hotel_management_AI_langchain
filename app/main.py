@@ -4,6 +4,7 @@ from app.api.v1.chat import router as chat_router
 from app.api.v1.tickets import router as tickets_router
 from app.api.v1.staff import router as staff_router
 from app.api.v1.voice_upload import router as voice_upload_router
+from app.api.v1.voice_websocket import router as voice_ws_router
 from app.config.settings import settings
 import uvicorn
 import logging
@@ -56,6 +57,7 @@ app.include_router(chat_router, prefix="/api/v1")
 app.include_router(tickets_router, prefix="/api/v1")
 app.include_router(staff_router, prefix="/api/v1")
 app.include_router(voice_upload_router, prefix="/api/v1")
+app.include_router(voice_ws_router, prefix="/api/v1")
 
 
 @app.get("/")

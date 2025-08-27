@@ -5,6 +5,7 @@
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
+#include <WebSocketsClient.h>
 
 // --- NeoPixel LED Configuration ---
 #include <Adafruit_NeoPixel.h>
@@ -42,6 +43,9 @@ Adafruit_NeoPixel pixel(NUMPIXELS, LED_PIN, NEO_GRB + NEO_KHZ800);
 bool isWIFIConnected;
 bool isSystemBusy = false; // New flag to prevent button press during operations
 SemaphoreHandle_t recordSemaphore;
+WebSocketsClient webSocket;
+volatile bool isWebSocketConnected = false;
+volatile bool isTTSStreaming = false;
 
 // Network credentials and server info
 const char *ssid = "DIGISOL_ABS ";
@@ -49,6 +53,11 @@ const char *password = "Gangaram#1947";
 const char *serverUrl = "https://ef7ab67679de.ngrok-free.app"; // Base URL for the server
 const char *conci_id = "001";
 const char* tempWavFilePath = "/temp_audio.wav";
+
+// WebSocket server details (derived from serverUrl)
+const char *WS_HOST = "ef7ab67679de.ngrok-free.app";
+const int   WS_PORT = 443;
+const char *WS_PATH = "/api/v1/voice_ws/voice_websocket?conci_id=001";
 
 // Function prototypes
 void i2sInitMic();
@@ -60,6 +69,10 @@ void createWavHeader(byte *header, int wavSize);
 void wifiConnect(void *pvParameters);
 void cleanupSPIFFS();
 void playWavFromUrl(const char* url);
+void startWebSocket();
+void webSocketEvent(WStype_t type, uint8_t * payload, size_t length);
+void webSocketLoopTask(void *pvParameters);
+void micStreamTask(void *pvParameters);
 
 // NeoPixel animation functions
 void turn_led_off();
@@ -99,9 +112,11 @@ void setup() {
 
     BaseType_t result1 = xTaskCreatePinnedToCore(wifiConnect, "wifi_Connect", 4096, NULL, 2, NULL, 0);
     BaseType_t result2 = xTaskCreatePinnedToCore(buttonTask, "button_Task", 2048, NULL, 1, NULL, 1);
-    BaseType_t result3 = xTaskCreatePinnedToCore(recordAndUploadAudio, "record_Upload", 12288, NULL, 3, NULL, 1);
+    BaseType_t result3 = xTaskCreatePinnedToCore(recordAndUploadAudio, "record_Upload", 12288, NULL, 1, NULL, 1);
+    BaseType_t result4 = xTaskCreatePinnedToCore(webSocketLoopTask, "ws_loop", 4096, NULL, 2, NULL, 0);
+    BaseType_t result5 = xTaskCreatePinnedToCore(micStreamTask, "mic_stream", 8192, NULL, 2, NULL, 1);
     
-    if (result1 != pdPASS || result2 != pdPASS || result3 != pdPASS) {
+    if (result1 != pdPASS || result2 != pdPASS || result3 != pdPASS || result4 != pdPASS || result5 != pdPASS) {
         Serial.println("Failed to create one or more tasks");
     } else {
         Serial.println("All tasks created successfully");
@@ -615,6 +630,159 @@ void playWavFromUrl(const char* url) {
         Serial.printf("HTTP GET failed for audio, error: %s\n", http.errorToString(httpCode).c_str());
     }
     http.end();
+}
+
+// ---------------- WebSocket Integration ----------------
+
+void startWebSocket() {
+    if (!isWIFIConnected) {
+        Serial.println("[WS] Not starting: WiFi not connected");
+        return;
+    }
+    Serial.printf("[WS] beginSSL host=%s port=%d path=%s\n", WS_HOST, WS_PORT, WS_PATH);
+    webSocket.beginSSL(WS_HOST, WS_PORT, WS_PATH);
+    webSocket.onEvent(webSocketEvent);
+    webSocket.setReconnectInterval(2000);
+    // Increase heartbeat intervals: 60s ping, 30s pong timeout, 2 retries
+    webSocket.enableHeartbeat(60000, 30000, 2);
+    Serial.println("[WS] Initialized, attempting connection...");
+}
+
+void webSocketEvent(WStype_t type, uint8_t * payload, size_t length) {
+    switch (type) {
+        case WStype_DISCONNECTED:
+            isWebSocketConnected = false;
+            isTTSStreaming = false; // Reset TTS state on disconnect
+            Serial.println("[WS] Disconnected - reset TTS state");
+            break;
+        case WStype_CONNECTED: {
+            isWebSocketConnected = true;
+            isTTSStreaming = false; // Ensure clean state on connect
+            Serial.printf("[WS] Connected to: %s\n", WS_HOST);
+            // Send handshake JSON
+            DynamicJsonDocument doc(256);
+            doc["type"] = "handshake";
+            doc["conci_id"] = conci_id;
+            doc["sample_rate"] = I2S_SAMPLE_RATE;
+            doc["sample_bits"] = I2S_SAMPLE_BITS;
+            String payloadStr;
+            serializeJson(doc, payloadStr);
+            webSocket.sendTXT(payloadStr);
+            break;
+        }
+        case WStype_TEXT: {
+            String msg = String((char*)payload, length);
+            Serial.printf("[WS] TEXT: %s\n", msg.c_str());
+            // Simple checks to avoid full JSON parsing overhead
+            if (msg.indexOf("wakeword_detected") >= 0) {
+                Serial.println("[WS] Wakeword detected by server");
+                // Brief blue pulse
+                pixel.setPixelColor(0, pixel.Color(0, 0, 150));
+                pixel.show();
+                vTaskDelay(200 / portTICK_PERIOD_MS);
+                turn_led_off();
+            } else if (msg.indexOf("tts_start") >= 0) {
+                Serial.println("[WS] TTS streaming start");
+                isTTSStreaming = true;
+                // Clear amp DMA buffer before playback
+                i2s_zero_dma_buffer(I2S_AMP_PORT);
+            } else if (msg.indexOf("tts_end") >= 0) {
+                Serial.println("[WS] TTS streaming end");
+                isTTSStreaming = false;
+                turn_led_off();
+            }
+            break;
+        }
+        case WStype_BIN: {
+            if (isTTSStreaming && length > 0) {
+                Serial.printf("[WS] BIN len=%u (playing)\n", (unsigned)length);
+                size_t totalWritten = 0;
+                while (totalWritten < length) {
+                    size_t toWrite = length - totalWritten;
+                    if (toWrite > 512) toWrite = 512; // chunk to reduce blocking
+                    size_t bytesWritten = 0;
+                    esp_err_t result = i2s_write(I2S_AMP_PORT, payload + totalWritten, toWrite, &bytesWritten, 100 / portTICK_PERIOD_MS);
+                    if (result != ESP_OK) {
+                        Serial.printf("[WS] I2S write error: %s\n", esp_err_to_name(result));
+                        break;
+                    }
+                    totalWritten += bytesWritten;
+                    if (bytesWritten == 0) {
+                        vTaskDelay(1);
+                    }
+                }
+            } else {
+                Serial.printf("[WS] BIN len=%u (ignored, TTS=%d)\n", (unsigned)length, (int)isTTSStreaming);
+            }
+            break;
+        }
+        case WStype_PING:
+            Serial.println("[WS] PING");
+            break;
+        case WStype_PONG:
+            Serial.println("[WS] PONG");
+            break;
+        case WStype_ERROR:
+            Serial.println("[WS] ERROR frame received");
+            break;
+        default:
+            Serial.printf("[WS] Unhandled type=%d len=%u\n", (int)type, (unsigned)length);
+            break;
+    }
+}
+
+void webSocketLoopTask(void *pvParameters) {
+    // Wait for WiFi
+    while (WiFi.status() != WL_CONNECTED) {
+        vTaskDelay(500 / portTICK_PERIOD_MS);
+    }
+    startWebSocket();
+    uint32_t lastLog = millis();
+    uint32_t lastEnsure = millis();
+    for (;;) {
+        webSocket.loop();
+        if (millis() - lastLog > 5000) {
+            Serial.printf("[WS] loop tick. connected=%d WiFi=%d\n", (int)isWebSocketConnected, (int)(WiFi.status()==WL_CONNECTED));
+            lastLog = millis();
+        }
+        // Ensure reconnect if stuck disconnected for >30s while WiFi is ok
+        if (WiFi.status() == WL_CONNECTED && !isWebSocketConnected && (millis() - lastEnsure > 30000)) {
+            Serial.println("[WS] Not connected for >30s, reinitializing beginSSL...");
+            startWebSocket();
+            lastEnsure = millis();
+        }
+        vTaskDelay(10 / portTICK_PERIOD_MS);
+    }
+}
+
+void micStreamTask(void *pvParameters) {
+    const size_t STREAM_READ_LEN = 1024; // Smaller chunk for lower latency
+    char *i2s_read_buff = (char *)malloc(STREAM_READ_LEN);
+    uint8_t *scaled_buff = (uint8_t *)malloc(STREAM_READ_LEN);
+    if (!i2s_read_buff || !scaled_buff) {
+        Serial.println("[WS] Mic stream buffer alloc failed");
+        vTaskDelete(NULL);
+        return;
+    }
+    size_t bytes_read = 0;
+    for (;;) {
+        if (isWIFIConnected && isWebSocketConnected && !isTTSStreaming) {
+            esp_err_t result = i2s_read(I2S_PORT_MIC, (void *)i2s_read_buff, STREAM_READ_LEN, &bytes_read, 20);
+            if (result == ESP_OK && bytes_read > 0) {
+                // Scale to 16-bit PCM
+                i2s_adc_data_scale(scaled_buff, (uint8_t *)i2s_read_buff, bytes_read);
+                webSocket.sendBIN(scaled_buff, bytes_read);
+            }
+        } else {
+            static uint32_t lastSkipLog = 0;
+            if (millis() - lastSkipLog > 5000) {
+                Serial.printf("[WS] Skipping mic send. WiFi=%d WS=%d TTS=%d\n", (int)isWIFIConnected, (int)isWebSocketConnected, (int)isTTSStreaming);
+                lastSkipLog = millis();
+            }
+            vTaskDelay(50 / portTICK_PERIOD_MS);
+        }
+        vTaskDelay(1);
+    }
 }
 
 // --- New button task for triggering recording ---
